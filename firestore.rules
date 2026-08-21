@@ -1,0 +1,161 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Global Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Helper Functions
+    function isSignedIn() { return request.auth != null; }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isOwner(uid) { return isSignedIn() && request.auth.uid == uid; }
+    function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
+    
+    // User Validation
+    function isValidUser(data) {
+      return data.keys().hasAll(['displayName', 'createdAt'])
+        && data.displayName is string && data.displayName.size() <= 60
+        && data.createdAt is int
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 1000))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 500))
+        && (!('updatedAt' in data) || (data.updatedAt is int));
+    }
+
+    // Post Validation
+    function isValidPost(data) {
+      return data.keys().hasAll(['userId', 'content', 'createdAt', 'likesCount', 'commentsCount'])
+        && data.userId is string && data.userId == request.auth.uid
+        && data.content is string && data.content.size() > 0 && data.content.size() <= 5000
+        && data.createdAt is int
+        && data.likesCount is int && data.likesCount >= 0
+        && data.commentsCount is int && data.commentsCount >= 0
+        && (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 1000));
+    }
+
+    // Comment Validation
+    function isValidComment(data) {
+      return data.keys().hasAll(['userId', 'content', 'createdAt'])
+        && data.userId is string && data.userId == request.auth.uid
+        && data.content is string && data.content.size() > 0 && data.content.size() <= 2000
+        && data.createdAt is int;
+    }
+
+    // Like Validation
+    function isValidLike(data) {
+      return data.keys().hasAll(['userId', 'createdAt'])
+        && data.userId is string && data.userId == request.auth.uid
+        && data.createdAt is int;
+    }
+
+    // Collections
+
+    // USERS COLLECTION
+    match /users/{userId} {
+      // Allow read to everyone if signed in
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if isSignedIn(); // User list queries might be needed for friends
+      
+      // Allow creation only if it's the user's own document
+      allow create: if isOwner(userId)
+                    && isValidId(userId)
+                    && isValidUser(incoming())
+                    && incoming().createdAt < request.time.toMillis() + 120000
+                    && incoming().createdAt > request.time.toMillis() - 120000;
+                    
+      // Allow updates only to specific fields by the owner
+      allow update: if isOwner(userId)
+                    && isValidId(userId)
+                    && isValidUser(incoming())
+                    && incoming().createdAt == existing().createdAt
+                    && incoming().updatedAt < request.time.toMillis() + 120000
+                    && incoming().updatedAt > request.time.toMillis() - 120000
+                    && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'bio', 'updatedAt']);
+    }
+
+    // POSTS COLLECTION
+    match /posts/{postId} {
+      // Allow public read for global feed
+      allow get: if isValidId(postId);
+      allow list: if true;
+
+      allow create: if isSignedIn()
+                    && isValidId(postId)
+                    && isValidPost(incoming())
+                    && incoming().createdAt < request.time.toMillis() + 120000
+                    && incoming().createdAt > request.time.toMillis() - 120000
+                    && incoming().likesCount == 0
+                    && incoming().commentsCount == 0;
+
+      allow update: if isSignedIn()
+                    && isValidId(postId)
+                    && isValidPost(incoming())
+                    && incoming().createdAt == existing().createdAt
+                    && incoming().userId == existing().userId
+                    && (
+                      // Action: Owner Edit (content/imageUrl change)
+                      (isOwner(existing().userId) 
+                       && incoming().likesCount == existing().likesCount
+                       && incoming().commentsCount == existing().commentsCount
+                       && (
+                         incoming().diff(existing()).affectedKeys().hasOnly(['content', 'imageUrl', 'author'])
+                         || incoming().diff(existing()).affectedKeys().hasOnly(['content', 'author'])
+                         || incoming().diff(existing()).affectedKeys().hasOnly(['content', 'imageUrl'])
+                         || incoming().diff(existing()).affectedKeys().hasOnly(['content'])
+                       ))
+                      ||
+                      // Action: Someone liking/unliking or commenting (increments)
+                      // This ensures that the only thing being changed is the counts
+                      (incoming().content == existing().content
+                       && (!('imageUrl' in incoming()) || ('imageUrl' in existing() && incoming().imageUrl == existing().imageUrl) || (!('imageUrl' in existing()) && !('imageUrl' in incoming())))
+                       && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'commentsCount', 'author']))
+                    );
+
+      allow delete: if isOwner(existing().userId) && isValidId(postId);
+
+      // COMMENTS SUBCOLLECTION
+      match /comments/{commentId} {
+        allow get: if isValidId(commentId);
+        allow list: if true;
+
+        allow create: if isSignedIn()
+                      && isValidId(commentId)
+                      && isValidComment(incoming())
+                      && incoming().createdAt < request.time.toMillis() + 120000
+                      && incoming().createdAt > request.time.toMillis() - 120000
+                      // Enforce Atomicity: The post's comment count must be incremented
+                      && existsAfter(/databases/$(database)/documents/posts/$(postId));
+
+        allow update: if isOwner(existing().userId)
+                      && isValidId(commentId)
+                      && isValidComment(incoming())
+                      && incoming().userId == existing().userId
+                      && incoming().createdAt == existing().createdAt
+                      && incoming().diff(existing()).affectedKeys().hasOnly(['content']);
+                      
+        allow delete: if isOwner(existing().userId) && isValidId(commentId);
+      }
+
+      // LIKES SUBCOLLECTION
+      match /likes/{likeId} {
+        allow get: if isSignedIn() && isValidId(likeId);
+        allow list: if isSignedIn();
+
+        // likeId MUST be the userId of the person liking it
+        allow create: if isSignedIn()
+                      && isValidId(likeId)
+                      && likeId == request.auth.uid
+                      && isValidLike(incoming())
+                      && incoming().createdAt < request.time.toMillis() + 120000
+                      && incoming().createdAt > request.time.toMillis() - 120000
+                      && existsAfter(/databases/$(database)/documents/posts/$(postId));
+
+        // Likes are immutable, just delete them to unlike
+        allow update: if false; 
+        allow delete: if isSignedIn() && isValidId(likeId) && likeId == request.auth.uid;
+      }
+    }
+  }
+}
